@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from datetime import datetime
 
 import fitz  # PyMuPDF
 import structlog
@@ -23,13 +24,8 @@ async def upload_document(
     Validates the file is a PDF, saves it to disk, extracts text using PyMuPDF,
     and stores metadata in the database.
 
-    Raises ValueError if the conversation already has a document or the file is not a PDF.
+    Raises ValueError if the file is not a PDF.
     """
-    # Check if conversation already has a document
-    existing = await get_document_for_conversation(session, conversation_id)
-    if existing is not None:
-        raise ValueError("Conversation already has a document. Only one document per conversation is allowed.")
-
     # Validate file type
     if file.content_type not in ("application/pdf", "application/x-pdf"):
         filename = file.filename or ""
@@ -99,8 +95,8 @@ async def upload_document(
 
 
 async def get_document(session: AsyncSession, document_id: str) -> Document | None:
-    """Get a document by its ID."""
-    stmt = select(Document).where(Document.id == document_id)
+    """Get a document by its ID (excluding soft-deleted documents)."""
+    stmt = select(Document).where(Document.id == document_id, Document.deleted == False)
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
 
@@ -108,7 +104,45 @@ async def get_document(session: AsyncSession, document_id: str) -> Document | No
 async def get_document_for_conversation(
     session: AsyncSession, conversation_id: str
 ) -> Document | None:
-    """Get the document for a conversation, if one exists."""
-    stmt = select(Document).where(Document.conversation_id == conversation_id)
+    """Get the first document for a conversation, if one exists.
+
+    Deprecated: Use get_documents_for_conversation for multi-document support.
+    """
+    stmt = select(Document).where(
+        Document.conversation_id == conversation_id, Document.deleted == False
+    )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
+
+
+async def get_documents_for_conversation(
+    session: AsyncSession, conversation_id: str
+) -> list[Document]:
+    """Get all non-deleted documents for a conversation, ordered by upload time."""
+    stmt = (
+        select(Document)
+        .where(Document.conversation_id == conversation_id, Document.deleted == False)
+        .order_by(Document.uploaded_at.asc())
+    )
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
+
+
+async def soft_delete_document(
+    session: AsyncSession, document_id: str
+) -> Document | None:
+    """Soft-delete a document by marking it as deleted with a timestamp.
+
+    Returns the deleted document if found, None otherwise.
+    """
+    document = await get_document(session, document_id)
+    if document is None:
+        return None
+
+    document.deleted = True
+    document.deleted_at = datetime.utcnow()
+    await session.commit()
+    await session.refresh(document)
+
+    logger.info("Soft-deleted document", document_id=document_id, filename=document.filename)
+    return document

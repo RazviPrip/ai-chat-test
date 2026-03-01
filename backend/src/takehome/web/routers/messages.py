@@ -14,8 +14,15 @@ from starlette.responses import StreamingResponse
 from takehome.db.models import Message
 from takehome.db.session import get_session
 from takehome.services.conversation import get_conversation, update_conversation
-from takehome.services.document import get_document_for_conversation
-from takehome.services.llm import chat_with_document, count_sources_cited, generate_title
+from takehome.services.document import get_documents_for_conversation
+from takehome.services.llm import (
+    calculate_confidence,
+    chat_with_documents,
+    count_sources_cited,
+    generate_title,
+    parse_citations,
+)
+from takehome.web.schemas import Citation, MessageOut
 
 logger = structlog.get_logger()
 
@@ -25,17 +32,6 @@ router = APIRouter(tags=["messages"])
 # --------------------------------------------------------------------------- #
 # Schemas
 # --------------------------------------------------------------------------- #
-
-
-class MessageOut(BaseModel):
-    id: str
-    conversation_id: str
-    role: str
-    content: str
-    sources_cited: int
-    created_at: datetime
-
-    model_config = {"from_attributes": True}
 
 
 class MessageCreate(BaseModel):
@@ -69,17 +65,43 @@ async def list_messages(
     result = await session.execute(stmt)
     messages = list(result.scalars().all())
 
-    return [
-        MessageOut(
-            id=m.id,
-            conversation_id=m.conversation_id,
-            role=m.role,
-            content=m.content,
-            sources_cited=m.sources_cited,
-            created_at=m.created_at,
-        )
-        for m in messages
+    # Load documents for citation parsing
+    documents = await get_documents_for_conversation(session, conversation_id)
+    document_contexts: list[dict[str, str]] = [
+        {"id": doc.id, "filename": doc.filename, "text": doc.extracted_text or ""}
+        for doc in documents
+        if doc.extracted_text
     ]
+
+    message_outs = []
+    for m in messages:
+        # Re-parse citations from content for assistant messages
+        citations: list[Citation] = []
+        confidence_level = None
+        confidence_score = None
+
+        if m.role == "assistant" and document_contexts:
+            citations = parse_citations(m.content, document_contexts)
+            has_documents = len(document_contexts) > 0
+            confidence_score, confidence_level = calculate_confidence(
+                citations, has_documents
+            )
+
+        message_outs.append(
+            MessageOut(
+                id=m.id,
+                conversation_id=m.conversation_id,
+                role=m.role,
+                content=m.content,
+                sources_cited=m.sources_cited,
+                created_at=m.created_at,
+                citations=citations,
+                confidence_level=confidence_level,
+                confidence_score=confidence_score,
+            )
+        )
+
+    return message_outs
 
 
 @router.post("/api/conversations/{conversation_id}/messages")
@@ -106,9 +128,13 @@ async def send_message(
 
     logger.info("User message saved", conversation_id=conversation_id, message_id=user_message.id)
 
-    # Load document text for the conversation
-    document = await get_document_for_conversation(session, conversation_id)
-    document_text: str | None = document.extracted_text if document else None
+    # Load all documents for the conversation
+    documents = await get_documents_for_conversation(session, conversation_id)
+    document_contexts: list[dict[str, str]] = [
+        {"id": doc.id, "filename": doc.filename, "text": doc.extracted_text or ""}
+        for doc in documents
+        if doc.extracted_text
+    ]
 
     # Load conversation history (exclude the message we just saved, it will be the user_message param)
     stmt = (
@@ -133,9 +159,9 @@ async def send_message(
         full_response = ""
 
         try:
-            async for chunk in chat_with_document(
+            async for chunk in chat_with_documents(
                 user_message=body.content,
-                document_text=document_text,
+                documents=document_contexts,
                 conversation_history=conversation_history,
             ):
                 full_response += chunk
@@ -154,6 +180,13 @@ async def send_message(
 
         # Count sources cited in the full response
         sources = count_sources_cited(full_response)
+
+        # Parse citations from the response
+        citations = parse_citations(full_response, document_contexts)
+
+        # Calculate confidence based on citations
+        has_documents = len(document_contexts) > 0
+        confidence_score, confidence_level = calculate_confidence(citations, has_documents)
 
         # Save the assistant message to the database.
         # We need a fresh session since the outer one may have been closed.
@@ -197,6 +230,17 @@ async def send_message(
                         "content": assistant_message.content,
                         "sources_cited": assistant_message.sources_cited,
                         "created_at": assistant_message.created_at.isoformat(),
+                        "confidence_level": confidence_level,
+                        "confidence_score": confidence_score,
+                        "citations": [
+                            {
+                                "document_id": c.document_id,
+                                "document_name": c.document_name,
+                                "page_number": c.page_number,
+                                "text_snippet": c.text_snippet,
+                            }
+                            for c in citations
+                        ],
                     },
                 }
             )

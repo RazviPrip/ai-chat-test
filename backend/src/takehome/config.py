@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -11,7 +11,11 @@ class Settings(BaseSettings):
     upload_dir: str = "uploads"
     max_upload_size: int = 25 * 1024 * 1024  # 25MB
 
-    model_config = {"env_file": ".env"}
+    # Confidence thresholds for AI responses
+    confidence_threshold_low: float = 0.75  # Below this, refuse to answer
+    confidence_threshold_high: float = 0.90  # Above this, high confidence
+
+    model_config = SettingsConfigDict(env_file=".env")
 
 
 settings = Settings()
